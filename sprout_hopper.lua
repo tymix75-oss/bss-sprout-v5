@@ -343,6 +343,7 @@ local state = {
     auto_speed60    = true,
     auto_sprinkler  = true,
     auto_dig        = true,
+    auto_bee_farm   = true,
     speed_locked    = false,
     auto_collect    = true,
     auto_jump       = true,
@@ -479,12 +480,16 @@ local rt = {
     engage_busy = false,
     rebuilding_ui = false,
     last_watchdog_t = 0,
+    farm_token = 0,
+    farm_active = false,
+    farm_field = nil,
+    prepop_tokens = 0,
 }
 
 local set_status, start_loop, stop_loop, request_toggle_hunt, refresh_ui, refresh_icon_grid
 local handle_found, fly_to_position, fly_to_sprout, stop_fly
 local stop_pop_watch, on_sprout_removed, get_owned_hive_id, ensure_hive_claimed, apply_speed_lock, deploy_sprinkler
-local start_dig_loop, stop_dig_loop, on_arrived_at_sprout_field
+local start_dig_loop, stop_dig_loop, start_prepop_farm, stop_prepop_farm, on_arrived_at_sprout_field
 local snapshot_inventory, send_sprout_report
 local apply_ultra_low_quality, apply_hide_others, strip_world_now, apply_responsive_layout
 
@@ -718,6 +723,7 @@ local function load_state()
         if decoded.auto_speed60 ~= nil then state.auto_speed60 = decoded.auto_speed60 == true end
         if decoded.auto_sprinkler ~= nil then state.auto_sprinkler = decoded.auto_sprinkler == true end
         if decoded.auto_dig ~= nil then state.auto_dig = decoded.auto_dig == true end
+        if decoded.auto_bee_farm ~= nil then state.auto_bee_farm = decoded.auto_bee_farm == true end
         state.speed_locked    = decoded.speed_locked == true
         if decoded.auto_collect ~= nil then state.auto_collect = decoded.auto_collect == true end
         if decoded.auto_jump ~= nil then state.auto_jump = decoded.auto_jump == true end
@@ -883,6 +889,7 @@ local function save_state()
         auto_speed60    = state.auto_speed60,
         auto_sprinkler  = state.auto_sprinkler,
         auto_dig        = state.auto_dig,
+        auto_bee_farm   = state.auto_bee_farm ~= false,
         speed_locked    = state.speed_locked,
         auto_collect    = state.auto_collect,
         auto_jump       = state.auto_jump,
@@ -1376,6 +1383,27 @@ local function is_pos_in_field(pos, snap)
     local dx = pos.X - snap.pos.X
     local dz = pos.Z - snap.pos.Z
     return (dx * dx + dz * dz) <= (85 * 85) and math.abs(pos.Y - snap.pos.Y) <= 55
+end
+
+local function clamp_pos_to_field(pos, snap, base_y)
+    local y = base_y or pos.Y
+    if snap and snap.zone and snap.zone.Parent then
+        local zp = snap.zone.Position
+        local hs = snap.zone.Size
+        local hx = math.max(5, hs.X * 0.5 - 5)
+        local hz = math.max(5, hs.Z * 0.5 - 5)
+        return Vector3.new(
+            math.clamp(pos.X, zp.X - hx, zp.X + hx),
+            y,
+            math.clamp(pos.Z, zp.Z - hz, zp.Z + hz)
+        )
+    end
+    local anchor = (snap and snap.pos) or pos
+    local flat = Vector3.new(pos.X - anchor.X, 0, pos.Z - anchor.Z)
+    if flat.Magnitude > 28 then
+        flat = flat.Unit * 28
+    end
+    return Vector3.new(anchor.X + flat.X, y, anchor.Z + flat.Z)
 end
 
 local function read_sprout_text(inst)
@@ -2016,6 +2044,7 @@ end
 
 fly_to_position = function(target_pos, field_label, inst_ref, y_offset)
     if not target_pos then return false, "Brak pozycji docelowej" end
+    stop_prepop_farm()
     stop_dig_loop()
     stop_fly()
     fly_token += 1
@@ -2283,7 +2312,12 @@ start_dig_loop = function(field_hint, max_duration_sec)
             end
             local mod = get_local_collect()
             if not mod then
-                task.wait(0.35)
+                local tool = char:FindFirstChildOfClass("Tool")
+                if tool and type(tool.Activate) == "function" then
+                    pcall(function() tool:Activate() end)
+                    dig_state.swings += 1
+                end
+                task.wait(0.28)
                 continue
             end
             local wait_s = 0.25
@@ -2294,7 +2328,13 @@ start_dig_loop = function(field_hint, max_duration_sec)
                 end
                 local rem = (type(mod.GetCooldownNow) == "function") and (tonumber(mod.GetCooldownNow()) or 0) or 0
                 if rem <= 0.025 then
-                    mod.Run()
+                    local ran = pcall(function() mod.Run() end)
+                    if not ran then
+                        local tool = char:FindFirstChildOfClass("Tool")
+                        if tool and type(tool.Activate) == "function" then
+                            pcall(function() tool:Activate() end)
+                        end
+                    end
                     dig_state.swings += 1
                     local after_cd = (type(mod.GetCooldownNow) == "function") and tonumber(mod.GetCooldownNow())
                         or (type(mod.GetCollectorCooldown) == "function") and tonumber(mod.GetCollectorCooldown())
@@ -2304,7 +2344,13 @@ start_dig_loop = function(field_hint, max_duration_sec)
                     return math.clamp(rem, 0.05, 0.8)
                 end
             end)
-            if ok_r and type(next_cd) == "number" then
+            if not ok_r then
+                local tool = char:FindFirstChildOfClass("Tool")
+                if tool and type(tool.Activate) == "function" then
+                    pcall(function() tool:Activate() end)
+                    dig_state.swings += 1
+                end
+            elseif type(next_cd) == "number" then
                 wait_s = next_cd
             end
             task.wait(wait_s)
@@ -2323,16 +2369,37 @@ on_arrived_at_sprout_field = function(field_name)
         apply_speed_lock(true, state.walk_speed)
         add_log("Doleciano do Sprouta -> zablokowano Speed " .. tostring(state.walk_speed) .. " na stale")
     end
-    if state.auto_sprinkler then
-        deploy_sprinkler(field_name)
-    end
-    if state.auto_dig then
+    if state.auto_dig and not dig_state.active then
         start_dig_loop(field_name)
         add_log("Auto-Kopanie aktywne (" .. tostring(dig_state.tool ~= "-" and dig_state.tool or "Palka") .. ") na " .. tostring(field_name))
     end
+    if state.auto_sprinkler then
+        deploy_sprinkler(field_name)
+    end
+    if state.auto_dig and not dig_state.active then
+        start_dig_loop(field_name)
+    end
+    if state.auto_bee_farm and not pop_state.active then
+        local farm_snap = watched_sprout
+        if not farm_snap or (field_name and farm_snap.field ~= field_name) then
+            local lp_a = Players.LocalPlayer
+            local hrp_a = lp_a and lp_a.Character and lp_a.Character:FindFirstChild("HumanoidRootPart")
+            if hrp_a then
+                farm_snap = make_field_snapshot(field_name, hrp_a.Position, watched_sprout and watched_sprout.instance)
+            end
+        end
+        if farm_snap then
+            if not watched_sprout then watched_sprout = farm_snap end
+            start_prepop_farm(farm_snap)
+        end
+    end
     if not pop_state.active then
+        local extras = {}
+        if state.auto_bee_farm then extras[#extras + 1] = "Ruch+Pszczoly" end
+        if state.auto_dig then extras[#extras + 1] = "Palka ON" end
+        local extra_txt = (#extras > 0) and (" | " .. table.concat(extras, " | ")) or ""
         set_status(string.format("Na polu %s (Speed %d LOCK%s) - czekam na pęknięcie...",
-            tostring(field_name), state.walk_speed, state.auto_dig and " | Kopanie ON" or ""), THEME.Green)
+            tostring(field_name), state.walk_speed, extra_txt), THEME.Green)
         if refresh_ui then pcall(refresh_ui) end
     end
 end
@@ -2728,6 +2795,205 @@ local function step_collect_field_once(snap, cooldown_map, collected_seen, track
     return gold_count + green_count, gold_count
 end
 
+stop_prepop_farm = function()
+    local was = rt.farm_active
+    rt.farm_token = (rt.farm_token or 0) + 1
+    rt.farm_active = false
+    rt.farm_field = nil
+    return was
+end
+
+start_prepop_farm = function(snap)
+    if not snap or not snap.pos then return false end
+    stop_prepop_farm()
+    if pop_state.active or state.running or hop_in_flight or fly_state.active or rt.unloaded or not state.auto_bee_farm then
+        return false
+    end
+
+    local my_token = rt.farm_token
+    rt.farm_active = true
+    rt.farm_field = snap.field
+
+    local anchor = snap.pos
+    local rx, rz = 16, 16
+    if snap.zone and snap.zone.Parent then
+        rx = math.clamp(snap.zone.Size.X * 0.34, 8, 20)
+        rz = math.clamp(snap.zone.Size.Z * 0.34, 8, 20)
+    end
+    local patrol_offsets = {
+        Vector3.new( rx,       0,  0),
+        Vector3.new( rx * 0.7, 0,  rz * 0.7),
+        Vector3.new( 0,        0,  rz),
+        Vector3.new(-rx * 0.7, 0,  rz * 0.7),
+        Vector3.new(-rx,       0,  0),
+        Vector3.new(-rx * 0.7, 0, -rz * 0.7),
+        Vector3.new( 0,        0, -rz),
+        Vector3.new( rx * 0.7, 0, -rz * 0.7),
+    }
+
+    task.spawn(function()
+        local cooldown_map = {}
+        local seen_near = {}
+        local last_target, best_dist, progress_at = nil, math.huge, 0
+        local patrol_idx = 1
+        local patrol_t = 0
+        local last_dig_check = 0
+
+        add_log("Farma przed popem ON (" .. tostring(snap.field) .. "): ruch po polu + tokeny pszczol + palka")
+        if refresh_ui then pcall(refresh_ui) end
+
+        while my_token == rt.farm_token and (not rt.unloaded) do
+            if (not state.auto_bee_farm) or pop_state.active or state.running or hop_in_flight then
+                break
+            end
+            if not (watched_sprout and watched_sprout.instance and watched_sprout.instance.Parent) then
+                break
+            end
+            if fly_state.active then
+                RunService.Heartbeat:Wait()
+                continue
+            end
+
+            local lp = Players.LocalPlayer
+            local char = lp and lp.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not (char and hrp and hum and hum.Health > 0) then
+                task.wait(0.2)
+                continue
+            end
+
+            local now_t = os.clock()
+            if state.auto_dig and (not dig_state.active) and (now_t - last_dig_check) >= 0.4 then
+                last_dig_check = now_t
+                start_dig_loop(snap.field)
+            end
+
+            local cur_pos = hrp.Position
+            for tok in pairs(seen_near) do
+                if not is_collectible_alive(tok) then
+                    seen_near[tok] = nil
+                    rt.prepop_tokens = (rt.prepop_tokens or 0) + 1
+                end
+            end
+
+            local cols = workspace:FindFirstChild("Collectibles")
+            local best_bee, best_bee_score = nil, math.huge
+            local best_sec, best_sec_score = nil, math.huge
+
+            if cols then
+                for _, ch in ipairs(cols:GetChildren()) do
+                    if is_collectible_alive(ch) and (ch.Transparency or 0) <= 0.35 and is_pos_in_field(ch.Position, snap) then
+                        local id = get_collectible_icon_id(ch)
+                        if id then
+                            local prio = get_token_priority(ch)
+                            local is_egg = (egg_drop_id_set[id] == true)
+                            local is_honey = (id == "1472135114")
+                            local is_bee_ability = (not is_egg) and (not is_honey)
+                            local dx = ch.Position.X - cur_pos.X
+                            local dy = ch.Position.Y - cur_pos.Y
+                            local dz = ch.Position.Z - cur_pos.Z
+                            local fdist = math.sqrt(dx * dx + dz * dz)
+
+                            local want_tier = 0
+                            if prio == 2 or is_bee_ability then
+                                want_tier = 1
+                            elseif prio == 1 or (is_honey and fdist <= 16) then
+                                want_tier = 2
+                            end
+
+                            if want_tier > 0 then
+                                if fdist <= 9.5 and math.abs(dy) <= 7.0 then
+                                    seen_near[ch] = true
+                                end
+                                if fdist <= 3.6 and math.abs(dy) <= 5.5 then
+                                    cooldown_map[ch] = now_t + 0.85
+                                    if last_target == ch then
+                                        last_target = nil
+                                        best_dist = math.huge
+                                    end
+                                elseif (cooldown_map[ch] or 0) <= now_t then
+                                    local score = fdist + math.abs(dy) * 1.4
+                                    if ch == last_target then score -= 3.0 end
+                                    if want_tier == 1 then
+                                        if score < best_bee_score then
+                                            best_bee, best_bee_score = ch, score
+                                        end
+                                    else
+                                        if score < best_sec_score then
+                                            best_sec, best_sec_score = ch, score
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            local target = best_bee or best_sec
+            if target then
+                local raw_dist = (target.Position - cur_pos).Magnitude
+                if last_target ~= target then
+                    last_target = target
+                    best_dist = raw_dist
+                    progress_at = now_t
+                else
+                    if raw_dist < (best_dist - 1.1) then
+                        best_dist = raw_dist
+                        progress_at = now_t
+                    elseif (now_t - progress_at) > 0.65 then
+                        cooldown_map[target] = now_t + 2.0
+                        last_target = nil
+                        best_dist = math.huge
+                        target = nil
+                    end
+                end
+            else
+                last_target = nil
+                best_dist = math.huge
+            end
+
+            if target then
+                local dest = clamp_pos_to_field(target.Position, snap, target.Position.Y)
+                local flat = Vector3.new(dest.X - cur_pos.X, 0, dest.Z - cur_pos.Z)
+                hum:MoveTo(dest)
+                if state.auto_jump and (target.Position.Y - cur_pos.Y) > 3.8 and flat.Magnitude <= 16 then
+                    hum.Jump = true
+                end
+            else
+                local live_anchor = (watched_sprout and watched_sprout.instance and watched_sprout.instance.Parent and get_pos(watched_sprout.instance)) or anchor
+                local off = patrol_offsets[patrol_idx]
+                local wp = clamp_pos_to_field(live_anchor + off, snap, cur_pos.Y)
+                local wp_flat = Vector3.new(wp.X - cur_pos.X, 0, wp.Z - cur_pos.Z)
+                if wp_flat.Magnitude <= 4.2 or (now_t - patrol_t) >= 1.75 then
+                    patrol_idx = (patrol_idx % #patrol_offsets) + 1
+                    patrol_t = now_t
+                    wp = clamp_pos_to_field(live_anchor + patrol_offsets[patrol_idx], snap, cur_pos.Y)
+                end
+                hum:MoveTo(wp)
+            end
+
+            RunService.Heartbeat:Wait()
+        end
+
+        if my_token == rt.farm_token then
+            rt.farm_active = false
+            rt.farm_field = nil
+            pcall(function()
+                local lp_s = Players.LocalPlayer
+                local hrp_s = lp_s and lp_s.Character and lp_s.Character:FindFirstChild("HumanoidRootPart")
+                local hum_s = lp_s and lp_s.Character and lp_s.Character:FindFirstChildOfClass("Humanoid")
+                if hum_s and hrp_s and not pop_state.active and not fly_state.active then
+                    hum_s:MoveTo(hrp_s.Position)
+                end
+            end)
+            if refresh_ui then pcall(refresh_ui) end
+        end
+    end)
+    return true
+end
+
 stop_pop_watch = function(reason)
     pop_watch_token += 1
     if pop_collect_conn then pcall(function() pop_collect_conn:Disconnect() end) pop_collect_conn = nil end
@@ -2745,6 +3011,7 @@ end
 
 local function watch_pop_and_resume(snap)
     if not snap then return end
+    stop_prepop_farm()
     local sess = sprout_session
     sprout_session = nil
     if not sess or not sess.inv_before or (sess.inv_before.honey or 0) <= 0 or next(sess.inv_before.eggs or {}) == nil then
@@ -2789,7 +3056,7 @@ local function watch_pop_and_resume(snap)
         end)
     end
 
-    add_log("Sprout pekl na " .. tostring(snap.field) .. " -> lece 60Hz po Zlote priorytety i Zielone tokeny")
+    add_log("Sprout pekl na " .. tostring(snap.field) .. " -> stopuje tokeny pszczol, zbieram TYLKO priorytety ze Sprouta")
     if refresh_ui then pcall(refresh_ui) end
 
     task.spawn(function()
@@ -2820,6 +3087,10 @@ local function watch_pop_and_resume(snap)
             local now_t = os.clock()
             local dt_s = math.clamp(now_t - last_step_t, 0.001, 0.05)
             last_step_t = now_t
+
+            if state.auto_dig and (not dig_state.active) and (not fly_state.active) then
+                start_dig_loop(snap.field)
+            end
 
             local rem_all, rem_gold = 0, 0
             if state.auto_collect and not fly_state.active then
@@ -2864,6 +3135,9 @@ local function watch_pop_and_resume(snap)
                 local now_s = os.clock()
                 local dt_s = math.clamp(now_s - last_step_t, 0.001, 0.05)
                 last_step_t = now_s
+                if state.auto_dig and (not dig_state.active) and (not fly_state.active) then
+                    start_dig_loop(snap.field)
+                end
                 local rem, rem_gold = step_collect_field_once(snap, cooldown_map, collected_seen, track_state, dt_s)
                 if rem == 0 then break end
                 if (now_s - sweep_ui_t) >= 0.18 then
@@ -3000,6 +3274,7 @@ on_sprout_removed = function()
         return
     end
     if watched_sprout and not pop_state.active then
+        stop_prepop_farm()
         local snap = watched_sprout
         watched_sprout = nil
         handling_sprout_inst = nil
@@ -3307,6 +3582,7 @@ end
 
 start_loop = function()
     if state.running then return end
+    stop_prepop_farm()
     stop_dig_loop()
     stop_pop_watch()
     stop_fly()
@@ -3419,6 +3695,7 @@ end
 stop_loop = function(reason, turn_off_hunt)
     search_token += 1
     hop_in_flight = false
+    stop_prepop_farm()
     stop_dig_loop()
     stop_pop_watch()
     stop_fly()
@@ -3767,6 +4044,8 @@ refresh_ui = function()
             btxt, bcol = "LOT NOCLIP", THEME.Cyan
         elseif pop_state.active then
             btxt, bcol = "ZBIERANIE", THEME.Amber
+        elseif rt.farm_active then
+            btxt, bcol = "FARMA + KOP", THEME.Green
         elseif has_found then
             btxt, bcol = "ZNALEZIONO", THEME.Green
         elseif state.running then
@@ -4004,10 +4283,17 @@ refresh_ui = function()
     end
     if ui.set_always_btn then
         ui.set_always_btn.Text = state.always_on
-            and "Zawsze ON (Nie przerywaj po smierci): AKTYWNE"
-            or "Zawsze ON (Auto-Wznow po smierci): WYLACZONE"
+            and "Zawsze ON: AKTYWNE"
+            or "Zawsze ON: WYLACZONE"
         ui.set_always_btn.BackgroundColor3 = state.always_on and Color3.fromRGB(26, 86, 62) or THEME.BtnNeutral
         ui.set_always_btn.TextColor3 = state.always_on and THEME.Text or THEME.Muted
+    end
+    if ui.set_beefarm_btn then
+        ui.set_beefarm_btn.Text = state.auto_bee_farm
+            and "Ruch+Pszczoly (przed popem): ON"
+            or "Ruch+Pszczoly (przed popem): OFF"
+        ui.set_beefarm_btn.BackgroundColor3 = state.auto_bee_farm and Color3.fromRGB(26, 86, 62) or THEME.BtnNeutral
+        ui.set_beefarm_btn.TextColor3 = state.auto_bee_farm and THEME.Text or THEME.Muted
     end
     if ui.set_mode_btn then
         ui.set_mode_btn.Text = state.hop_mode == "native"
@@ -5062,11 +5348,17 @@ local function build_ui()
     wh_pad.Parent = wh_box
     ui.set_wh_box = wh_box
 
-    local set_always_btn = make_btn(p_set, "Zawsze ON (Nie przerywaj po smierci): AKTYWNE", Color3.fromRGB(26, 86, 62), THEME.Text, 10)
-    set_always_btn.Size = UDim2.new(1, 0, 0, 34)
+    local set_always_btn = make_btn(p_set, "Zawsze ON: AKTYWNE", Color3.fromRGB(26, 86, 62), THEME.Text, 10)
+    set_always_btn.Size = UDim2.new(0.50, -3, 0, 34)
     set_always_btn.Position = UDim2.fromOffset(0, 496)
     add_stroke(set_always_btn, THEME.Border, 1)
     ui.set_always_btn = set_always_btn
+
+    local set_beefarm_btn = make_btn(p_set, "Ruch+Pszczoly (przed popem): ON", Color3.fromRGB(26, 86, 62), THEME.Text, 9)
+    set_beefarm_btn.Size = UDim2.new(0.50, -3, 0, 34)
+    set_beefarm_btn.Position = UDim2.new(0.50, 3, 0, 496)
+    add_stroke(set_beefarm_btn, THEME.Border, 1)
+    ui.set_beefarm_btn = set_beefarm_btn
 
     local man_pill = make_btn(p_set, "Schowaj (Ikona)", Color3.fromRGB(28, 56, 86), THEME.Cyan, 10)
     man_pill.Size = UDim2.new(0.32, -3, 0, 34)
@@ -5087,6 +5379,20 @@ local function build_ui()
             set_status("Zawsze ON: Wlaczone (nie wygasnie po smierci)", THEME.Green)
         else
             set_status("Zawsze ON: Wylaczone (pojedynczy STOP zatrzyma)", THEME.Amber)
+        end
+        save_state()
+        refresh_ui()
+    end))
+    table.insert(conns, set_beefarm_btn.MouseButton1Click:Connect(function()
+        state.auto_bee_farm = not state.auto_bee_farm
+        if not state.auto_bee_farm then
+            stop_prepop_farm()
+            set_status("Ruch + tokeny pszczol (przed popem): OFF", THEME.Amber)
+        else
+            if watched_sprout and not pop_state.active and not state.running and not fly_state.active and rt.arrived_inst == watched_sprout.instance then
+                start_prepop_farm(watched_sprout)
+            end
+            set_status("Ruch + tokeny pszczol (przed popem): ON", THEME.Green)
         end
         save_state()
         refresh_ui()
@@ -5213,6 +5519,7 @@ local function build_ui()
         state.auto_speed60 = true
         state.auto_sprinkler = true
         state.auto_dig = true
+        state.auto_bee_farm = true
         state.auto_collect = true
         state.auto_jump = true
         state.auto_next = true
@@ -5422,6 +5729,7 @@ local function unload()
     search_token += 1
     potato_token += 1
     hop_in_flight = false
+    stop_prepop_farm()
     stop_dig_loop()
     stop_pop_watch()
     stop_fly()
@@ -5536,6 +5844,9 @@ do
                     if (hrp.Position - pop_state.snap.pos).Magnitude > 75 then
                         fly_to_position(pop_state.snap.pos, pop_state.snap.field, nil, CONFIG.FlyTargetHeight)
                     end
+                    if state.auto_dig and pop_state.active and not dig_state.active then
+                        start_dig_loop(pop_state.snap.field)
+                    end
                     return
                 end
                 if watched_sprout and watched_sprout.instance and watched_sprout.instance.Parent and state.auto_fly then
@@ -5593,11 +5904,22 @@ task.spawn(function()
                     local hrp_w = char_w and char_w:FindFirstChild("HumanoidRootPart")
                     local hum_w = char_w and char_w:FindFirstChildOfClass("Humanoid")
                     local first_m = live_m[1]
-                    local far_or_unarrived = (rt.arrived_inst ~= first_m.instance)
-                        or (hrp_w and first_m.pos and (hrp_w.Position - first_m.pos).Magnitude > 85)
+                    local on_field_w = (watched_sprout and hrp_w and is_pos_in_field(hrp_w.Position, watched_sprout))
+                        or (hrp_w and first_m.pos and (hrp_w.Position - first_m.pos).Magnitude <= 95)
+                    local far_or_unarrived = (rt.arrived_inst ~= first_m.instance) or (not on_field_w)
                     if state.auto_fly and char_w and hrp_w and hum_w and hum_w.Health > 0 and far_or_unarrived then
                         handling_sprout_inst = nil
                         handle_found(live_m)
+                    elseif (not far_or_unarrived) and char_w and hrp_w and hum_w and hum_w.Health > 0 then
+                        if not watched_sprout or watched_sprout.instance ~= first_m.instance then
+                            watched_sprout = make_field_snapshot(first_m.field, first_m.pos, first_m.instance)
+                        end
+                        if state.auto_dig and not dig_state.active then
+                            start_dig_loop(first_m.field)
+                        end
+                        if state.auto_bee_farm and not rt.farm_active then
+                            start_prepop_farm(watched_sprout)
+                        end
                     end
                 end
             end
@@ -5702,6 +6024,7 @@ local api = {
     dig_state       = dig_state,
     collect_now     = run_manual_collect_on_current_field,
     set_auto_dig    = function(v) state.auto_dig = v == true; if not state.auto_dig then stop_dig_loop() end; save_state(); if refresh_ui then pcall(refresh_ui) end end,
+    set_auto_bee_farm = function(v) state.auto_bee_farm = v == true; if not state.auto_bee_farm then stop_prepop_farm() elseif watched_sprout and not pop_state.active then start_prepop_farm(watched_sprout) end; save_state(); if refresh_ui then pcall(refresh_ui) end end,
     set_auto_jump   = function(v) state.auto_jump = v == true; save_state(); if refresh_ui then pcall(refresh_ui) end end,
     stop_pop_watch  = stop_pop_watch,
     queue_reload    = queue_reload_script,
