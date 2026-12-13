@@ -350,6 +350,8 @@ local state = {
     esp_enabled     = true,
     ultra_low       = true,
     hide_others     = true,
+    always_on       = true,       -- Keep hunting active across deaths/hops until explicitly turned off
+    hunt_active     = true,
     ui_scale        = 0,          -- 0 = Auto-fit Viewport (Mobile/PC), or 0.50..1.20
     ui_hidden       = false,      -- Minimized into floating Mobile Pill
     pill_pos        = nil,        -- { xs, xo, ys, yo }
@@ -411,6 +413,7 @@ local pop_state = {
     active           = false,
     collecting       = false,
     field            = nil,
+    snap             = nil,
     spawned_drops    = 0,
     collected_tokens = 0,
     pop_at           = 0,
@@ -469,8 +472,16 @@ local hop_deadline = 0
 local current_target_job = nil
 local native_fails = 0
 local ui = {}
+local rt = {
+    unloaded = false,
+    stop_confirm_until = 0,
+    arrived_inst = nil,
+    engage_busy = false,
+    rebuilding_ui = false,
+    last_watchdog_t = 0,
+}
 
-local set_status, start_loop, stop_loop, refresh_ui, refresh_icon_grid
+local set_status, start_loop, stop_loop, request_toggle_hunt, refresh_ui, refresh_icon_grid
 local handle_found, fly_to_position, fly_to_sprout, stop_fly
 local stop_pop_watch, on_sprout_removed, get_owned_hive_id, ensure_hive_claimed, apply_speed_lock, deploy_sprinkler
 local start_dig_loop, stop_dig_loop, on_arrived_at_sprout_field
@@ -714,6 +725,12 @@ local function load_state()
         if decoded.esp_enabled ~= nil then state.esp_enabled = decoded.esp_enabled == true end
         if decoded.ultra_low ~= nil then state.ultra_low = decoded.ultra_low == true end
         if decoded.hide_others ~= nil then state.hide_others = decoded.hide_others == true end
+        if decoded.always_on ~= nil then state.always_on = decoded.always_on == true end
+        if decoded.hunt_active ~= nil then
+            state.hunt_active = decoded.hunt_active == true
+        else
+            state.hunt_active = state.always_on or state.running
+        end
         if decoded.ui_scale ~= nil then
             local sc = tonumber(decoded.ui_scale) or 0
             state.ui_scale = (sc <= 0) and 0 or math.clamp(sc, 0.50, 1.20)
@@ -873,6 +890,8 @@ local function save_state()
         esp_enabled     = state.esp_enabled,
         ultra_low       = state.ultra_low,
         hide_others     = state.hide_others,
+        always_on       = state.always_on == true,
+        hunt_active     = state.hunt_active == true,
         ui_scale        = state.ui_scale or 0,
         ui_hidden       = state.ui_hidden == true,
         pill_pos        = state.pill_pos,
@@ -1981,7 +2000,7 @@ end
 
 local function wait_for_character_hrp(max_wait, check_fn)
     local deadline = os.clock() + (max_wait or 12)
-    while gui_root and gui_root.Parent and os.clock() < deadline do
+    while (not rt.unloaded) and os.clock() < deadline do
         if check_fn and not check_fn() then return nil, nil, nil end
         local lp = Players.LocalPlayer
         local char = lp and lp.Character
@@ -2015,8 +2034,12 @@ fly_to_position = function(target_pos, field_label, inst_ref, y_offset)
         if refresh_ui then pcall(refresh_ui) end
     end
 
-    local char, hrp, hum = wait_for_character_hrp(12, function() return my_token == fly_token end)
-    if my_token ~= fly_token or not (gui_root and gui_root.Parent) then
+    local char, hrp, hum = wait_for_character_hrp(14, function() return my_token == fly_token end)
+    if rt.unloaded then
+        cleanup_fly_connections()
+        return false, "Skrypt wylaczony"
+    end
+    if my_token ~= fly_token then
         cleanup_fly_connections()
         return false, "Przerwano lot"
     end
@@ -2117,8 +2140,8 @@ fly_to_position = function(target_pos, field_label, inst_ref, y_offset)
     end)
 
     while my_token == fly_token and (not arrived) and (not fly_err) and (os.clock() - start_t) < CONFIG.FlyTimeoutSec do
-        if not (gui_root and gui_root.Parent) then
-            fly_err = "Zamknieto menu"
+        if rt.unloaded then
+            fly_err = "Skrypt wylaczony"
             break
         end
         task.wait(0.05)
@@ -2243,7 +2266,7 @@ start_dig_loop = function(field_hint, max_duration_sec)
 
     local deadline = max_duration_sec and (os.clock() + max_duration_sec) or nil
     task.spawn(function()
-        while my_token == dig_token and gui_root and gui_root.Parent do
+        while my_token == dig_token and (not rt.unloaded) do
             if deadline and os.clock() >= deadline then break end
             if (not max_duration_sec) and (not state.auto_dig) then break end
             if state.running or hop_in_flight or fly_state.active then
@@ -2320,6 +2343,7 @@ fly_to_sprout = function(entry)
     if not pos then return false, "Brak pozycji Sprouta" end
     local ok, info = fly_to_position(pos, entry.field, entry.instance, CONFIG.FlyTargetHeight)
     if ok then
+        rt.arrived_inst = entry.instance
         on_arrived_at_sprout_field(entry.field)
     end
     return ok, info
@@ -2354,7 +2378,7 @@ get_owned_hive_id = function()
 end
 
 ensure_hive_claimed = function()
-    while hive_state.claiming and gui_root and gui_root.Parent do
+    while hive_state.claiming and (not rt.unloaded) do
         task.wait(0.15)
     end
     local existing = get_owned_hive_id()
@@ -2745,6 +2769,7 @@ local function watch_pop_and_resume(snap)
     pop_state.active = true
     pop_state.collecting = state.auto_collect
     pop_state.field = snap.field
+    pop_state.snap = snap
     pop_state.spawned_drops = 0
     pop_state.collected_tokens = 0
     pop_state.pop_at = pop_at
@@ -2784,7 +2809,7 @@ local function watch_pop_and_resume(snap)
         local last_step_t = os.clock()
         local last_ui_t = 0
 
-        while my_token == pop_watch_token and gui_root and gui_root.Parent do
+        while my_token == pop_watch_token and (not rt.unloaded) do
             local new_sprouts = inspect_matching_sprouts()
             if #new_sprouts > 0 then
                 stop_pop_watch()
@@ -2804,10 +2829,15 @@ local function watch_pop_and_resume(snap)
                 pop_state.collecting = false
             end
 
+            local lp_c = Players.LocalPlayer
+            local hrp_c = lp_c and lp_c.Character and lp_c.Character:FindFirstChild("HumanoidRootPart")
+            local far_after_death = hrp_c and snap.pos and ((hrp_c.Position - snap.pos).Magnitude > 110)
+
             local since_pop = now_t - pop_state.pop_at
             local since_last = now_t - pop_state.last_drop_at
             if (since_pop >= CONFIG.PopInitialGraceSec and since_last >= quiet_goal)
-                or since_pop >= max_wait then
+                or since_pop >= max_wait
+                or (far_after_death and rem_all == 0 and since_last >= 2.5 and (state.hunt_active or state.always_on)) then
                 break
             end
 
@@ -2821,10 +2851,10 @@ local function watch_pop_and_resume(snap)
             RunService.Heartbeat:Wait()
         end
 
-        if my_token == pop_watch_token and gui_root and gui_root.Parent and state.auto_collect then
+        if my_token == pop_watch_token and (not rt.unloaded) and state.auto_collect then
             local sweep_deadline = os.clock() + CONFIG.CollectSweepExtraSec
             local sweep_ui_t = 0
-            while my_token == pop_watch_token and gui_root and gui_root.Parent and os.clock() < sweep_deadline do
+            while my_token == pop_watch_token and (not rt.unloaded) and os.clock() < sweep_deadline do
                 local new_sprouts = inspect_matching_sprouts()
                 if #new_sprouts > 0 then
                     stop_pop_watch()
@@ -2852,10 +2882,11 @@ local function watch_pop_and_resume(snap)
             if hum and hrp then hum:MoveTo(hrp.Position) end
         end)
 
-        if my_token ~= pop_watch_token or not (gui_root and gui_root.Parent) then
+        if my_token ~= pop_watch_token or rt.unloaded then
             if pop_collect_conn then pcall(function() pop_collect_conn:Disconnect() end) pop_collect_conn = nil end
             pop_state.active = false
             pop_state.collecting = false
+            pop_state.snap = nil
             return
         end
 
@@ -2864,6 +2895,7 @@ local function watch_pop_and_resume(snap)
         if pop_collect_conn then pcall(function() pop_collect_conn:Disconnect() end) pop_collect_conn = nil end
         pop_state.active = false
         pop_state.collecting = false
+        pop_state.snap = nil
         stop_dig_loop()
         save_state()
 
@@ -2885,7 +2917,7 @@ local function watch_pop_and_resume(snap)
             end
         end
 
-        if not state.auto_next then
+        if (not state.auto_next) and (not state.hunt_active) and (not state.always_on) then
             set_status(string.format("Zakonczono na %s (zebrano: %d, dropow: %d). Auto-Next OFF.", snap.field, total_tok, total_drops), THEME.Muted)
             if refresh_ui then pcall(refresh_ui) end
             return
@@ -2895,7 +2927,8 @@ local function watch_pop_and_resume(snap)
         if refresh_ui then pcall(refresh_ui) end
         task.wait(CONFIG.AfterTokensResumeSec)
 
-        if my_token ~= pop_watch_token or not (gui_root and gui_root.Parent) or state.running then return end
+        if my_token ~= pop_watch_token or rt.unloaded or state.running then return end
+        if (not state.hunt_active) and (not state.always_on) and (not state.auto_next) then return end
         local late_sprouts = inspect_matching_sprouts()
         if #late_sprouts > 0 then
             handle_found(late_sprouts)
@@ -2930,7 +2963,7 @@ local function run_manual_collect_on_current_field(duration_sec)
     local deadline = os.clock() + (duration_sec or 8)
     local last_step_t = os.clock()
     local last_ui_t = 0
-    while my_token == pop_watch_token and gui_root and gui_root.Parent and os.clock() < deadline do
+    while my_token == pop_watch_token and (not rt.unloaded) and os.clock() < deadline do
         local now_t = os.clock()
         local dt_s = math.clamp(now_t - last_step_t, 0.001, 0.05)
         last_step_t = now_t
@@ -2970,9 +3003,11 @@ on_sprout_removed = function()
         local snap = watched_sprout
         watched_sprout = nil
         handling_sprout_inst = nil
+        rt.arrived_inst = nil
         watch_pop_and_resume(snap)
     else
         handling_sprout_inst = nil
+        rt.arrived_inst = nil
         if refresh_ui then pcall(refresh_ui) end
     end
 end
@@ -3145,6 +3180,7 @@ local function wait_for_world_ready(token)
     local okP, place_info = pcall(require, ReplicatedFirst:FindFirstChild("PlaceInfo"))
     if okP and type(place_info) == "table" and place_info.PlaceType ~= "Main" then
         state.running = false
+        state.hunt_active = false
         save_state()
         set_status("Zatrzymano: zla mapa (" .. tostring(place_info.PlaceType) .. ")", THEME.Red)
         if refresh_ui then pcall(refresh_ui) end
@@ -3175,6 +3211,7 @@ handle_found = function(list)
     local first = list[1]
     if handling_sprout_inst == first.instance then return end
     handling_sprout_inst = first.instance
+    rt.arrived_inst = nil
     state.running = false
     hop_in_flight = false
     stop_pop_watch()
@@ -3200,15 +3237,40 @@ handle_found = function(list)
     if refresh_ui then pcall(refresh_ui) end
 
     if state.auto_fly then
+        rt.engage_busy = true
         task.spawn(function()
-            if state.auto_hive then ensure_hive_claimed() end
-            if watched_sprout and first.instance and first.instance.Parent then
-                fly_to_sprout(first)
-            elseif watched_sprout then
-                local ok_fb = fly_to_position(watched_sprout.pos, watched_sprout.field, nil, CONFIG.FlyTargetHeight)
-                if ok_fb then
-                    on_arrived_at_sprout_field(watched_sprout.field)
+            local ok_e, err_e = pcall(function()
+                for attempt = 1, 5 do
+                    if rt.unloaded or state.running or (not watched_sprout) then return end
+                    if state.auto_hive and get_owned_hive_id() == nil then
+                        ensure_hive_claimed()
+                    end
+                    if rt.unloaded or state.running or (not watched_sprout) then return end
+                    local ok_f, info_f = false, nil
+                    if first.instance and first.instance.Parent then
+                        ok_f, info_f = fly_to_sprout(first)
+                    elseif watched_sprout then
+                        ok_f, info_f = fly_to_position(watched_sprout.pos, watched_sprout.field, nil, CONFIG.FlyTargetHeight)
+                        if ok_f then
+                            rt.arrived_inst = watched_sprout.instance
+                            on_arrived_at_sprout_field(watched_sprout.field)
+                        end
+                    end
+                    if ok_f then return end
+                    if info_f == "Przerwano lot" or info_f == "Skrypt wylaczony" then return end
+                    if not (state.hunt_active or state.always_on) then return end
+                    set_status("Zgineles / przerwa -> wracam na Sprout (" .. tostring(attempt) .. "/5)...", THEME.Amber)
+                    local _, hrp_r = wait_for_character_hrp(14, function()
+                        return (not rt.unloaded) and (not state.running)
+                    end)
+                    if not hrp_r then return end
+                    task.wait(0.35)
+                    if not (first.instance and first.instance.Parent) then return end
                 end
+            end)
+            rt.engage_busy = false
+            if not ok_e then
+                add_log("Blad lotu do Sprouta: " .. tostring(err_e))
             end
         end)
     elseif state.auto_hive then
@@ -3250,7 +3312,9 @@ start_loop = function()
     stop_fly()
     watched_sprout = nil
     handling_sprout_inst = nil
+    rt.arrived_inst = nil
     sprout_session = nil
+    state.hunt_active = true
     state.running = true
     state.found = nil
     if state.started_at == 0 then state.started_at = now_sec() end
@@ -3352,7 +3416,7 @@ start_loop = function()
     end)
 end
 
-stop_loop = function(reason)
+stop_loop = function(reason, turn_off_hunt)
     search_token += 1
     hop_in_flight = false
     stop_dig_loop()
@@ -3360,11 +3424,41 @@ stop_loop = function(reason)
     stop_fly()
     watched_sprout = nil
     handling_sprout_inst = nil
+    rt.arrived_inst = nil
     sprout_session = nil
     state.running = false
+    if turn_off_hunt ~= false then
+        state.hunt_active = false
+    end
+    rt.stop_confirm_until = 0
     save_state()
     set_status(reason or "Zatrzymano przez uzytkownika", THEME.Muted)
     if refresh_ui then pcall(refresh_ui) end
+end
+
+request_toggle_hunt = function()
+    local active_now = state.running or state.hunt_active
+    if not active_now then
+        rt.stop_confirm_until = 0
+        state.hunt_active = true
+        start_loop()
+        return
+    end
+    if state.always_on then
+        local now_t = os.clock()
+        if now_t < (rt.stop_confirm_until or 0) then
+            state.always_on = false
+            state.hunt_active = false
+            rt.stop_confirm_until = 0
+            stop_loop("Wylaczono szukanie (2x STOP)", true)
+        else
+            rt.stop_confirm_until = now_t + 3.0
+            set_status("Tryb Zawsze ON — kliknij STOP 2x zeby calkiem wylaczyc", THEME.Amber, true)
+            if refresh_ui then pcall(refresh_ui) end
+        end
+    else
+        stop_loop("Zatrzymano przez uzytkownika", true)
+    end
 end
 
 -- =============================================================================
@@ -3851,15 +3945,20 @@ refresh_ui = function()
         ui.tog_mode.TextColor3 = THEME.Text
     end
 
+    local hunting_now = state.running or state.hunt_active
+    local confirm_stop = hunting_now and state.always_on and (os.clock() < (rt.stop_confirm_until or 0))
     local start_lbl_idle = is_mobile_device() and "SZUKAJ" or "SZUKAJ (F6)"
-    local stop_lbl_run   = is_mobile_device() and "STOP" or "STOP (F6)"
+    local stop_lbl_run   = confirm_stop and "KLIK 2x (OFF)" or (state.always_on and "Zawsze ON (2x OFF)" or (is_mobile_device() and "STOP" or "STOP (F6)"))
+    local stop_col       = confirm_stop and THEME.Amber or THEME.Red
     if ui.side_start_btn then
-        ui.side_start_btn.Text = state.running and stop_lbl_run or start_lbl_idle
-        ui.side_start_btn.BackgroundColor3 = state.running and THEME.Red or THEME.Blue
+        ui.side_start_btn.Text = hunting_now and (confirm_stop and "KLIK 2x (OFF)" or (is_mobile_device() and "STOP (2x)" or "STOP (F6)")) or start_lbl_idle
+        ui.side_start_btn.BackgroundColor3 = hunting_now and stop_col or THEME.Blue
+        ui.side_start_btn.TextColor3 = confirm_stop and THEME.Bg or THEME.Text
     end
     if ui.main_start_btn then
-        ui.main_start_btn.Text = state.running and stop_lbl_run or "SZUKAJ SERWERA"
-        ui.main_start_btn.BackgroundColor3 = state.running and THEME.Red or THEME.Blue
+        ui.main_start_btn.Text = hunting_now and stop_lbl_run or "SZUKAJ SERWERA"
+        ui.main_start_btn.BackgroundColor3 = hunting_now and stop_col or THEME.Blue
+        ui.main_start_btn.TextColor3 = confirm_stop and THEME.Bg or THEME.Text
     end
     if ui.main_act_btn then
         if fly_state.active then
@@ -3902,6 +4001,13 @@ refresh_ui = function()
         ui.set_others_btn.Text = state.hide_others and "Ukryj Graczy: ON" or "Ukryj Graczy: OFF"
         ui.set_others_btn.BackgroundColor3 = state.hide_others and Color3.fromRGB(48, 72, 112) or THEME.BtnNeutral
         ui.set_others_btn.TextColor3 = state.hide_others and THEME.Text or THEME.Muted
+    end
+    if ui.set_always_btn then
+        ui.set_always_btn.Text = state.always_on
+            and "Zawsze ON (Nie przerywaj po smierci): AKTYWNE"
+            or "Zawsze ON (Auto-Wznow po smierci): WYLACZONE"
+        ui.set_always_btn.BackgroundColor3 = state.always_on and Color3.fromRGB(26, 86, 62) or THEME.BtnNeutral
+        ui.set_always_btn.TextColor3 = state.always_on and THEME.Text or THEME.Muted
     end
     if ui.set_mode_btn then
         ui.set_mode_btn.Text = state.hop_mode == "native"
@@ -3979,14 +4085,16 @@ refresh_ui = function()
             p_col, p_txt = THEME.Gold, string.format("ZBIER %d", pop_state.collected_tokens or 0)
         elseif has_found then
             p_col, p_txt = THEME.Green, tostring(live_matched[1].field or "SPROUT")
-        elseif state.running then
+        elseif state.running or state.hunt_active then
             p_col, p_txt = THEME.Blue, "#" .. tostring(state.hops)
         end
         ui.mob_pill_dot.BackgroundColor3 = p_col
         ui.mob_pill_lbl.Text = string.format("%s | %d FPS", p_txt, live_fps)
         ui.mob_pill_lbl.TextColor3 = p_col
-        ui.mob_pill_act.Text = state.running and "■" or "▶"
-        ui.mob_pill_act.BackgroundColor3 = state.running and THEME.Red or THEME.Blue
+        local pill_hunting = state.running or state.hunt_active
+        local pill_confirm = pill_hunting and state.always_on and (os.clock() < (rt.stop_confirm_until or 0))
+        ui.mob_pill_act.Text = pill_hunting and (pill_confirm and "?" or "■") or "▶"
+        ui.mob_pill_act.BackgroundColor3 = pill_hunting and (pill_confirm and THEME.Amber or THEME.Red) or THEME.Blue
         ui.mob_pill.Visible = state.ui_hidden == true
     end
 
@@ -4001,7 +4109,10 @@ local function mount_gui_root()
         local ok, hui = pcall(gethui)
         if ok and typeof(hui) == "Instance" then
             if hui:IsA("ScreenGui") then
-                pcall(function() hui.Enabled = true end)
+                pcall(function()
+                    hui.Enabled = true
+                    hui.ResetOnSpawn = false
+                end)
                 local wrap = Instance.new("Frame")
                 wrap.Name = "OrionBssSproutStudioPro"
                 wrap.Size = UDim2.fromScale(1, 1)
@@ -4213,7 +4324,7 @@ local function build_ui()
         end))
     end
     table.insert(conns, pill_act.MouseButton1Click:Connect(function()
-        if state.running then stop_loop() else start_loop() end
+        request_toggle_hunt()
     end))
 
     -- Header Bar with subtle gradient & custom brand emblem
@@ -4951,17 +5062,35 @@ local function build_ui()
     wh_pad.Parent = wh_box
     ui.set_wh_box = wh_box
 
+    local set_always_btn = make_btn(p_set, "Zawsze ON (Nie przerywaj po smierci): AKTYWNE", Color3.fromRGB(26, 86, 62), THEME.Text, 10)
+    set_always_btn.Size = UDim2.new(1, 0, 0, 34)
+    set_always_btn.Position = UDim2.fromOffset(0, 496)
+    add_stroke(set_always_btn, THEME.Border, 1)
+    ui.set_always_btn = set_always_btn
+
     local man_pill = make_btn(p_set, "Schowaj (Ikona)", Color3.fromRGB(28, 56, 86), THEME.Cyan, 10)
     man_pill.Size = UDim2.new(0.32, -3, 0, 34)
-    man_pill.Position = UDim2.fromOffset(0, 496)
+    man_pill.Position = UDim2.fromOffset(0, 536)
 
     local man_reset = make_btn(p_set, "Przywroc Domyslne", Color3.fromRGB(76, 48, 32), THEME.Text, 10)
     man_reset.Size = UDim2.new(0.36, -4, 0, 34)
-    man_reset.Position = UDim2.new(0.32, 2, 0, 496)
+    man_reset.Position = UDim2.new(0.32, 2, 0, 536)
 
     local man_unload = make_btn(p_set, "Wylacz Skrypt", Color3.fromRGB(98, 30, 34), THEME.Text, 10)
     man_unload.Size = UDim2.new(0.32, -2, 0, 34)
-    man_unload.Position = UDim2.new(0.68, 2, 0, 496)
+    man_unload.Position = UDim2.new(0.68, 2, 0, 536)
+
+    table.insert(conns, set_always_btn.MouseButton1Click:Connect(function()
+        state.always_on = not state.always_on
+        if state.always_on then
+            state.hunt_active = true
+            set_status("Zawsze ON: Wlaczone (nie wygasnie po smierci)", THEME.Green)
+        else
+            set_status("Zawsze ON: Wylaczone (pojedynczy STOP zatrzyma)", THEME.Amber)
+        end
+        save_state()
+        refresh_ui()
+    end))
 
     table.insert(conns, set_potato_btn.MouseButton1Click:Connect(function()
         apply_ultra_low_quality(not state.ultra_low)
@@ -5090,6 +5219,8 @@ local function build_ui()
         state.esp_enabled = true
         state.ultra_low = true
         state.hide_others = true
+        state.always_on = true
+        state.hunt_active = true
         state.ui_scale = 0
         state.ui_hidden = false
         state.webhook_enabled = true
@@ -5185,10 +5316,10 @@ local function build_ui()
         end
     end))
     table.insert(conns, side_start_btn.MouseButton1Click:Connect(function()
-        if state.running then stop_loop() else start_loop() end
+        request_toggle_hunt()
     end))
     table.insert(conns, main_start_btn.MouseButton1Click:Connect(function()
-        if state.running then stop_loop() else start_loop() end
+        request_toggle_hunt()
     end))
     table.insert(conns, ui.tog_hive.MouseButton1Click:Connect(function()
         state.auto_hive = not state.auto_hive
@@ -5287,6 +5418,7 @@ local function build_ui()
 end
 
 local function unload()
+    rt.unloaded = true
     search_token += 1
     potato_token += 1
     hop_in_flight = false
@@ -5304,6 +5436,7 @@ local function unload()
     end
     watched_sprout = nil
     handling_sprout_inst = nil
+    rt.arrived_inst = nil
     sprout_session = nil
     state.running = false
     save_state()
@@ -5391,15 +5524,84 @@ do
             end
         end))
     end
+    if lp then
+        table.insert(conns, lp.CharacterAdded:Connect(function(new_char)
+            task.spawn(function()
+                local hum = new_char:WaitForChild("Humanoid", 8)
+                local hrp = new_char:WaitForChild("HumanoidRootPart", 8)
+                if rt.unloaded or not (hum and hrp) then return end
+                task.wait(0.35)
+                if rt.unloaded or state.running or hop_in_flight or fly_state.active or rt.engage_busy then return end
+                if pop_state.active and pop_state.snap and pop_state.snap.pos and state.auto_fly then
+                    if (hrp.Position - pop_state.snap.pos).Magnitude > 75 then
+                        fly_to_position(pop_state.snap.pos, pop_state.snap.field, nil, CONFIG.FlyTargetHeight)
+                    end
+                    return
+                end
+                if watched_sprout and watched_sprout.instance and watched_sprout.instance.Parent and state.auto_fly then
+                    local live_p = get_pos(watched_sprout.instance) or watched_sprout.pos
+                    if live_p and (hrp.Position - live_p).Magnitude > 75 then
+                        set_status("Respawn po smierci -> wracam na Sprout (" .. tostring(watched_sprout.field) .. ")", THEME.Cyan)
+                        local ok_r = fly_to_position(live_p, watched_sprout.field, watched_sprout.instance, CONFIG.FlyTargetHeight)
+                        if ok_r and watched_sprout then
+                            rt.arrived_inst = watched_sprout.instance
+                            on_arrived_at_sprout_field(watched_sprout.field)
+                        end
+                    end
+                end
+            end)
+        end))
+    end
 end
 
 if state.speed_locked then
     apply_speed_lock(true, state.walk_speed)
 end
 
+-- UI Refresh + Self-Heal + Always-ON Death/Stall Watchdog
 task.spawn(function()
-    while gui_root and gui_root.Parent do
+    while not rt.unloaded do
+        if (not gui_root or not gui_root.Parent) and not rt.rebuilding_ui then
+            rt.rebuilding_ui = true
+            pcall(build_ui)
+            task.defer(populate_icon_tiles)
+            rt.rebuilding_ui = false
+        end
         pcall(refresh_ui)
+
+        local now_w = os.clock()
+        if (now_w - (rt.last_watchdog_t or 0)) >= 1.4 then
+            rt.last_watchdog_t = now_w
+            if (state.hunt_active or state.always_on)
+                and (not state.running)
+                and (not hop_in_flight)
+                and (not fly_state.active)
+                and (not pop_state.active)
+                and (not hive_state.claiming)
+                and (not rt.engage_busy)
+            then
+                local live_m = inspect_matching_sprouts()
+                if #live_m == 0 then
+                    watched_sprout = nil
+                    handling_sprout_inst = nil
+                    rt.arrived_inst = nil
+                    set_status("Zawsze ON: wznawiam szukanie serwerow...", THEME.Blue)
+                    start_loop()
+                else
+                    local lp_w = Players.LocalPlayer
+                    local char_w = lp_w and lp_w.Character
+                    local hrp_w = char_w and char_w:FindFirstChild("HumanoidRootPart")
+                    local hum_w = char_w and char_w:FindFirstChildOfClass("Humanoid")
+                    local first_m = live_m[1]
+                    local far_or_unarrived = (rt.arrived_inst ~= first_m.instance)
+                        or (hrp_w and first_m.pos and (hrp_w.Position - first_m.pos).Magnitude > 85)
+                    if state.auto_fly and char_w and hrp_w and hum_w and hum_w.Health > 0 and far_or_unarrived then
+                        handling_sprout_inst = nil
+                        handle_found(live_m)
+                    end
+                end
+            end
+        end
         task.wait(CONFIG.UiRefreshIntervalSec)
     end
 end)
@@ -5429,7 +5631,7 @@ end))
 table.insert(conns, UserInputService.InputBegan:Connect(function(inp, processed)
     if processed then return end
     if inp.KeyCode == CONFIG.ToggleKey then
-        if state.running then stop_loop() else start_loop() end
+        request_toggle_hunt()
     end
 end))
 
@@ -5504,6 +5706,9 @@ local api = {
     stop_pop_watch  = stop_pop_watch,
     queue_reload    = queue_reload_script,
     switch_server   = invoke_native_switch,
+    set_always_on   = function(v) state.always_on = v == true; if state.always_on then state.hunt_active = true end; save_state(); if refresh_ui then pcall(refresh_ui) end end,
+    toggle_hunt     = request_toggle_hunt,
+    is_hunting      = function() return state.running or state.hunt_active end,
     set_ultra_low   = function(v) apply_ultra_low_quality(v == true); if refresh_ui then pcall(refresh_ui) end end,
     set_hide_others = function(v) apply_hide_others(v == true); if refresh_ui then pcall(refresh_ui) end end,
     strip_now       = function() strip_world_now(true) end,
@@ -5533,13 +5738,15 @@ env.__sprout_studio = api
 
 local initial_found, initial_all = inspect_matching_sprouts()
 if #initial_found > 0 then
+    if state.always_on then state.hunt_active = true end
     handle_found(initial_found)
-elseif state.running then
+elseif state.running or state.hunt_active or state.always_on then
     state.running = false
+    state.hunt_active = true
     if #initial_all > 0 then
         set_status("Pominieto Sprout [" .. tostring(initial_all[1].tier) .. "] (filtr) - szukam...", THEME.Amber)
     else
-        set_status("Wznowiono po skoku - sprawdzam Sprouty...", THEME.Blue)
+        set_status("Zawsze ON: szukam Sproutow...", THEME.Blue)
     end
     refresh_ui()
     start_loop()
